@@ -1,20 +1,139 @@
+from types import SimpleNamespace
 import cv2
 import numpy as np
-# from utils.bbox_utils import get_bbox_width, get_center_of_bbox
+from utils.bbox_utils import get_bbox_width, get_center_of_bbox
 from ultralytics import YOLO
+from ultralytics.trackers.bot_sort import BOTSORT
 import supervision as sv
 import pickle
 import os
 
+
+class _DetectionsAdapter:
+    """Adapter converting supervision.Detections to the interface expected by Ultralytics BOTSORT."""
+
+    def __init__(self, xyxy: np.ndarray, conf: np.ndarray, cls: np.ndarray):
+        self.xyxy = xyxy.astype(np.float32) if len(xyxy) else np.empty((0, 4), dtype=np.float32)
+        self.conf = conf.astype(np.float32) if len(conf) else np.empty((0,), dtype=np.float32)
+        self.cls = cls.astype(np.float32) if len(cls) else np.empty((0,), dtype=np.float32)
+        if len(self.xyxy):
+            w = self.xyxy[:, 2] - self.xyxy[:, 0]
+            h = self.xyxy[:, 3] - self.xyxy[:, 1]
+            cx = self.xyxy[:, 0] + w * 0.5
+            cy = self.xyxy[:, 1] + h * 0.5
+            self.xywh = np.stack([cx, cy, w, h], axis=1).astype(np.float32)
+        else:
+            self.xywh = np.empty((0, 4), dtype=np.float32)
+
+    @classmethod
+    def from_supervision(cls, detections: sv.Detections) -> "_DetectionsAdapter":
+        if len(detections) == 0:
+            return cls(
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+            )
+        conf = detections.confidence if detections.confidence is not None else np.ones(len(detections), dtype=np.float32)
+        class_id = detections.class_id if detections.class_id is not None else np.zeros(len(detections), dtype=np.float32)
+        return cls(detections.xyxy, conf, class_id)
+
+    def __len__(self) -> int:
+        return len(self.xyxy)
+
+    def __getitem__(self, idx) -> "_DetectionsAdapter":
+        return _DetectionsAdapter(self.xyxy[idx], self.conf[idx], self.cls[idx])
+
+
 class Tracker:
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, frame_rate: int = 25):
         self.model = YOLO(model_path)
-        self.tracker = sv.ByteTrack(lost_track_buffer=120)
+        self.frame_rate = frame_rate
+        self._botsort_args = SimpleNamespace(
+            tracker_type="botsort",
+            track_high_thresh=0.4,
+            track_low_thresh=0.1,
+            new_track_thresh=0.45,
+            track_buffer=90,
+            match_thresh=0.85,
+            fuse_score=True,
+            gmc_method="sparseOptFlow",
+            proximity_thresh=0.5,
+            appearance_thresh=0.8,
+            with_reid=False,
+            model="auto",
+        )
+        self.player_tracker = BOTSORT(args=self._botsort_args, frame_rate=frame_rate)
+        self.referee_tracker = BOTSORT(args=self._botsort_args, frame_rate=frame_rate)
+
+    def reset_trackers(self, frame_rate: int | None = None):
+        if frame_rate is not None and frame_rate > 0:
+            self.frame_rate = int(round(frame_rate))
+        self.player_tracker = BOTSORT(args=self._botsort_args, frame_rate=self.frame_rate)
+        self.referee_tracker = BOTSORT(args=self._botsort_args, frame_rate=self.frame_rate)
+        self.player_tracker.reset()
+        self.referee_tracker.reset()
+
+    def process_frame(self, frame, conf: float = 0.15):
+        """Detect, track (BoT-SORT), and annotate a single frame for real-time streaming."""
+        detection = self.model.predict(frame, conf=conf, verbose=False)[0]
+        cls_name = detection.names
+        cls_name_inv = {v: k for k, v in cls_name.items()}
+
+        detection_supervision = sv.Detections.from_ultralytics(detection)
+
+        if "goalkeeper" in cls_name_inv:
+            goalkeeper_mask = detection_supervision.class_id == cls_name_inv["goalkeeper"]
+            detection_supervision.class_id[goalkeeper_mask] = cls_name_inv["player"]
+
+        frame_tracks = {"player": {}, "referee": {}, "ball": {}}
+
+        player_detections = detection_supervision[
+            detection_supervision.class_id == cls_name_inv["player"]
+        ].with_nms(threshold=0.5, class_agnostic=True)
+
+        referee_detections = detection_supervision[
+            detection_supervision.class_id == cls_name_inv["referee"]
+        ].with_nms(threshold=0.5, class_agnostic=True)
+
+        tracked_players = self.player_tracker.update(
+            _DetectionsAdapter.from_supervision(player_detections),
+            img=frame,
+        )
+        tracked_referees = self.referee_tracker.update(
+            _DetectionsAdapter.from_supervision(referee_detections),
+            img=frame,
+        )
+
+        annotated = frame.copy()
+
+        for track in tracked_players:
+            bbox = track[:4].tolist()
+            track_id = int(track[4])
+            frame_tracks["player"][track_id] = {"bbox": bbox}
+            annotated = self.draw_ellipse(annotated, bbox, (0, 0, 255), track_id)
+
+        for track in tracked_referees:
+            bbox = track[:4].tolist()
+            track_id = int(track[4])
+            frame_tracks["referee"][track_id] = {"bbox": bbox}
+            annotated = self.draw_ellipse(annotated, bbox, (0, 255, 255))
+
+        ball_detections = detection_supervision[
+            detection_supervision.class_id == cls_name_inv["ball"]
+        ]
+        if len(ball_detections) > 0:
+            best_ball_idx = int(np.argmax(ball_detections.confidence))
+            ball_bbox = ball_detections.xyxy[best_ball_idx].tolist()
+            frame_tracks["ball"][1] = {"bbox": ball_bbox}
+            annotated = self.draw_traingle(annotated, ball_bbox, (0, 255, 0))
+
+        return annotated, frame_tracks
+
     def detect_frames(self, frames):
         batch_size = 20
         detection = []
         for i in range(0, len(frames), batch_size):
-            detection_batch = self.model.predict(frames[i:i+batch_size], conf = 0.1)
+            detection_batch = self.model.predict(frames[i:i+batch_size], conf=0.15)
             detection += detection_batch
         return detection
 
@@ -26,7 +145,7 @@ class Tracker:
         cv2.ellipse(
             frame,
             center=(x_center, y2),
-            axes= (width, int(0.35*width)),
+            axes=(int(width), int(0.35 * width)),
             angle=0.0,
             startAngle=-45,
             endAngle=235,
@@ -49,7 +168,7 @@ class Tracker:
             cv2.putText(
                 frame,
                 f"{track_id}",
-                (int(x1_rect), int(y1_rect + 15)),
+                (int(x1_text), int(y1_rect + 15)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
                 (0, 0, 0),
@@ -87,41 +206,61 @@ class Tracker:
             "referee": []
         }
 
+        self.player_tracker.reset()
+        self.referee_tracker.reset()
+
         for frame_nums, detection in enumerate(detections):
             cls_name = detection.names
-            cls_name_inv = {v:k for k, v in cls_name.items()}
+            cls_name_inv = {v: k for k, v in cls_name.items()}
 
             detection_supervision = sv.Detections.from_ultralytics(detection)
 
-            for object_id, class_id in enumerate(detection_supervision.class_id):
-                if cls_name[class_id] == 'goalkeeper':
-                    detection_supervision.class_id[object_id] = cls_name_inv["player"]
-            detection_with_track = self.tracker.update_with_detections(detection_supervision)
+            # Gộp goalkeeper vào class player
+            if "goalkeeper" in cls_name_inv:
+                goalkeeper_mask = detection_supervision.class_id == cls_name_inv["goalkeeper"]
+                detection_supervision.class_id[goalkeeper_mask] = cls_name_inv["player"]
 
             tracks["player"].append({})
             tracks["referee"].append({})
             tracks["ball"].append({})
 
-            for frame_detection in detection_with_track:
-                bbox = frame_detection[0].tolist()
-                cls_id = frame_detection[3]
-                track_id = frame_detection[4]
+            # Tách riêng player, referee và ball để không tranh/nhảy ID giữa các class
+            player_detections = detection_supervision[
+                detection_supervision.class_id == cls_name_inv["player"]
+            ].with_nms(threshold=0.5, class_agnostic=True)
 
-                if cls_id == cls_name_inv['player']:
-                    tracks["player"][frame_nums][track_id] = {"bbox":bbox}
+            referee_detections = detection_supervision[
+                detection_supervision.class_id == cls_name_inv["referee"]
+            ].with_nms(threshold=0.5, class_agnostic=True)
 
-                if cls_id == cls_name_inv['referee']:
-                    tracks["referee"][frame_nums][track_id] = {"bbox":bbox}
+            tracked_players = self.player_tracker.update(
+                _DetectionsAdapter.from_supervision(player_detections),
+                img=frames[frame_nums],
+            )
+            tracked_referees = self.referee_tracker.update(
+                _DetectionsAdapter.from_supervision(referee_detections),
+                img=frames[frame_nums],
+            )
 
-                if cls_id == cls_name_inv['ball']:
-                    tracks["ball"][frame_nums][track_id] = {"bbox":bbox}
+            for track in tracked_players:
+                bbox = track[:4].tolist()
+                track_id = int(track[4])
+                tracks["player"][frame_nums][track_id] = {"bbox": bbox}
 
-            for frame_detection in detection_supervision:
-                bbox = frame_detection[0].tolist()
-                cls_id = frame_detection[3]
+            for track in tracked_referees:
+                bbox = track[:4].tolist()
+                track_id = int(track[4])
+                tracks["referee"][frame_nums][track_id] = {"bbox": bbox}
 
-                if cls_id == cls_name_inv['ball']:
-                    tracks["ball"][frame_nums][1] = {"bbox": bbox}
+            # Ball không đưa vào ByteTrack (chọn detection có confidence cao nhất mỗi frame)
+            ball_detections = detection_supervision[
+                detection_supervision.class_id == cls_name_inv["ball"]
+            ]
+            if len(ball_detections) > 0:
+                best_ball_idx = int(np.argmax(ball_detections.confidence))
+                tracks["ball"][frame_nums][1] = {
+                    "bbox": ball_detections.xyxy[best_ball_idx].tolist()
+                }
 
         if stub_path is not None:
             with open(stub_path, 'wb') as f:
