@@ -5,7 +5,7 @@ def main():
 
     tracker = Tracker('models/best.pt')
 
-    tracks = tracker.get_object_tracks(video_frame, read_from_stub = True, stub_path='stub/track_stub.pkl')
+    tracks = tracker.get_object_tracks(video_frame, read_from_stub=True, stub_path='stub/track_stub.pkl')
 
     output_video_frames = tracker.draw_annotation(video_frame, tracks)
 
