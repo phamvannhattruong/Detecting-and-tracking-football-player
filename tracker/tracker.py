@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from utils.bbox_utils import get_bbox_width, get_center_of_bbox
+# from utils.bbox_utils import get_bbox_width, get_center_of_bbox
 from ultralytics import YOLO
 import supervision as sv
 import pickle
